@@ -12,6 +12,7 @@ const { createClient } = require('@supabase/supabase-js');
 const app = express();
 app.set('trust proxy', 1); 
 
+// الحماية الأساسية
 app.use(helmet());
 app.use(cors());
 app.use(express.json({ limit: '10kb' }));
@@ -31,6 +32,9 @@ if (!JWT_SECRET || JWT_SECRET.length < 32) {
 const GOOGLE_CLIENT_ID = '572901406239-ft74dvvuomeimdndcu3bqnrhnvmr63ur.apps.googleusercontent.com';
 const googleClient = new OAuth2Client(GOOGLE_CLIENT_ID);
 
+// مسار الفحص لـ UptimeRobot (قبل الـ Rate Limit حتى لا يستهلك الحد)
+app.get('/health', (req, res) => res.json({ ok: true, timestamp: new Date() }));
+
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 20,
@@ -49,13 +53,19 @@ const authenticateToken = (req, res, next) => {
   });
 };
 
+// ==========================================
+// 1. مسار التسجيل (تم إصلاح طول كلمة المرور)
+// ==========================================
 app.post('/api/register', authLimiter, async (req, res) => {
   try {
     const { email, password, username } = req.body;
     if (!email || !password) return res.status(400).json({ error: 'Please enter email and password' });
+    
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     if (!emailRegex.test(email)) return res.status(400).json({ error: 'Invalid email format' });
-    if (password.length < 1 || password.length > 72) return res.status(400).json({ error: 'Password is invalid' });
+    
+    // إصلاح: منع كلمات المرور القصيرة جداً (الحد الأدنى 8 أحرف)
+    if (password.length < 8 || password.length > 72) return res.status(400).json({ error: 'Password must be 8-72 characters' });
     if (username && username.length > 20) return res.status(400).json({ error: 'Username is too long' });
 
     const { data: existingUser } = await supabase.from('users').select('email').eq('email', email).single();
@@ -73,6 +83,9 @@ app.post('/api/register', authLimiter, async (req, res) => {
   }
 });
 
+// ==========================================
+// 2. مسار تسجيل الدخول
+// ==========================================
 app.post('/api/login', authLimiter, async (req, res) => {
   try {
     const { email, password } = req.body;
@@ -90,6 +103,9 @@ app.post('/api/login', authLimiter, async (req, res) => {
   }
 });
 
+// ==========================================
+// 3. مسار الدخول بجوجل
+// ==========================================
 app.post('/api/auth/google', authLimiter, async (req, res) => {
   try {
     const { idToken } = req.body;
@@ -110,6 +126,9 @@ app.post('/api/auth/google', authLimiter, async (req, res) => {
   }
 });
 
+// ==========================================
+// 4. مسار شراء البروكسي
+// ==========================================
 app.post('/api/buy-proxy', authenticateToken, async (req, res) => {
   try {
     const { plan } = req.body;
@@ -128,17 +147,27 @@ app.post('/api/buy-proxy', authenticateToken, async (req, res) => {
   }
 });
 
+// ==========================================
+// 5. مسار تغيير كلمة المرور (تم إصلاح الثغرة)
+// ==========================================
 app.post('/api/change-password', authenticateToken, async (req, res) => {
   try {
     const { oldPassword, newPassword } = req.body;
     const userId = req.user.id;
-    if (!newPassword || newPassword.length > 72) return res.status(400).json({ error: 'Invalid password' });
+    
+    if (!newPassword || newPassword.length < 8 || newPassword.length > 72) return res.status(400).json({ error: 'New password must be 8-72 characters' });
+    
     const { data: user, error } = await supabase.from('users').select('password').eq('id', userId).single();
     if (error || !user) return res.status(404).json({ error: 'User not found' });
-    if (user.password) {
-        const isMatch = await bcrypt.compare(oldPassword, user.password);
-        if (!isMatch) return res.status(400).json({ error: 'Incorrect old password' });
+
+    // إصلاح: منع تخطي التحقق من كلمة المرور القديمة في حسابات جوجل
+    if (!user.password) {
+        return res.status(400).json({ error: 'Google accounts cannot change password directly here.' });
     }
+
+    const isMatch = await bcrypt.compare(oldPassword || '', user.password);
+    if (!isMatch) return res.status(400).json({ error: 'Incorrect old password' });
+
     const salt = await bcrypt.genSalt(10);
     const hashedNewPassword = await bcrypt.hash(newPassword, salt);
     await supabase.from('users').update({ password: hashedNewPassword }).eq('id', userId);
@@ -148,6 +177,9 @@ app.post('/api/change-password', authenticateToken, async (req, res) => {
   }
 });
 
+// ==========================================
+// 6. مسار جلب البروكسيات المجانية
+// ==========================================
 app.get('/api/proxies', authenticateToken, async (req, res) => {
   try {
     const response = await axios.get('https://proxmint.com/api/free-proxies?protocol=socks5&anonymity=elite&countryCode=us&limit=100');
@@ -160,7 +192,7 @@ app.get('/api/proxies', authenticateToken, async (req, res) => {
 });
 
 // ==========================================
-// 🚀 مسار التحقق من FaucetPay
+// 7. مسار التحقق من FaucetPay (تم إصلاح ثغرة الخصم المزدوج والعمود)
 // ==========================================
 app.post('/api/verify-faucetpay', authenticateToken, async (req, res) => {
   const { txId, amount } = req.body;
@@ -169,19 +201,12 @@ app.post('/api/verify-faucetpay', authenticateToken, async (req, res) => {
   if (!txId || !amount) return res.status(400).json({ error: 'Missing transaction ID or amount' });
 
   try {
-    // 1. التحقق من عدم استخدام رقم العملية مسبقاً في قاعدة البيانات
-    const { data: existingTx } = await supabase.from('transactions').select('id').eq('txid', txId).single();
-    if (existingTx) return res.status(400).json({ error: 'Transaction ID already used' });
-
-    // 2. الاتصال بـ FaucetPay API للتحقق من العملية
-    // ملاحظة: يعتمد FaucetPay على التحقق عبر الـ IPN أو API. هنا نستخدم API التحقق.
     const FAUCETPAY_API_KEY = process.env.FAUCETPAY_API_KEY;
     if (!FAUCETPAY_API_KEY) {
         return res.status(500).json({ error: 'FaucetPay API Key is missing in server config' });
     }
 
-    // استدعاء واجهة FaucetPay (كمثال، قد تحتاج لتعديل الرابط حسب توثيقهم الرسمي)
-    // في الغالب، التحقق يتم عبر الـ IPN. لكن إذا كان لديهم endpoint للتحقق من TxID:
+    // التحقق من العملية عبر واجهة FaucetPay
     const response = await axios.get(`https://faucetpay.io/api/v1/checktransaction`, {
       params: {
         api_key: FAUCETPAY_API_KEY,
@@ -189,21 +214,35 @@ app.post('/api/verify-faucetpay', authenticateToken, async (req, res) => {
       }
     });
 
-    // التحقق من نجاح الاستجابة والمبلغ
     if (!response.data || response.data.status !== 200 || parseFloat(response.data.amount) < parseFloat(amount)) {
        return res.status(400).json({ error: 'Transaction not found or invalid amount' });
     }
 
-    // 3. تحديث رصيد المستخدم
+    // إدراج العملية أولاً باستخدام العمود reference (وليس txid)
+    // الاعتماد على Unique Index في قاعدة البيانات لمنع التكرار
+    const { error: insertError } = await supabase.from('transactions').insert([{ 
+        user_id: userId, 
+        amount: parseFloat(amount), 
+        reference: txId, 
+        type: 'faucetpay_topup', 
+        status: 'completed' 
+    }]);
+
+    if (insertError) {
+        // كود 23505 يعني أن رقم العملية مسجل مسبقاً
+        if (insertError.code === '23505') {
+            return res.status(400).json({ error: 'Transaction ID already used' });
+        }
+        throw insertError;
+    }
+
+    // تحديث الرصيد
     const { data: userData, error: userError } = await supabase.from('users').select('balance').eq('id', userId).single();
     if (userError) throw userError;
 
     const newBalance = (userData.balance || 0) + parseFloat(amount);
     const { error: updateError } = await supabase.from('users').update({ balance: newBalance }).eq('id', userId);
     if (updateError) throw updateError;
-
-    // 4. تسجيل العملية
-    await supabase.from('transactions').insert([{ user_id: userId, amount: parseFloat(amount), txid: txId, type: 'faucetpay_topup', status: 'completed' }]);
 
     res.json({ message: 'Payment verified successfully', newBalance: newBalance });
 
