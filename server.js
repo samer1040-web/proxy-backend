@@ -69,7 +69,16 @@ function encryptVoucherCode(code) {
   encrypted += cipher.final('hex');
   return `${iv.toString('hex')}:${cipher.getAuthTag().toString('hex')}:${encrypted}`;
 }
-
+function decryptVoucherCode(encryptedData) {
+  const [ivHex, authTagHex, encrypted] = encryptedData.split(':');
+  const iv = Buffer.from(ivHex, 'hex');
+  const authTag = Buffer.from(authTagHex, 'hex');
+  const decipher = crypto.createDecipheriv('aes-256-gcm', Buffer.from(AES_KEY, 'hex'), iv);
+  decipher.setAuthTag(authTag);
+  let decrypted = decipher.update(encrypted, 'hex', 'utf8');
+  decrypted += decipher.final('utf8');
+  return decrypted;
+}
 // Auth Routes
 app.post('/api/register', authLimiter, async (req, res) => {
   try {
@@ -275,9 +284,45 @@ app.delete('/api/admin/support/delete/:userId', requireAdmin, async (req, res) =
   } catch (e) { res.status(500).json({ error: 'Error' }); }
 });
 
-// Vouchers
-app.post('/api/voucher/generate', (req, res) => {
-  res.status(503).json({ error: 'Temporarily disabled' });
+app.post('/api/voucher/generate', async (req, res) => {
+  if (process.env.VOUCHER_GEN_ENABLED !== 'true') return res.status(503).json({ error: 'SERVICE_DISABLED' });
+
+  const { amount_cents, lootearn_tx_id, timestamp } = req.body;
+  const signature = req.headers['x-signature'];
+
+  if (!amount_cents || !lootearn_tx_id || !timestamp || !signature) return res.status(400).json({ error: 'MISSING_FIELDS' });
+
+  const now = Math.floor(Date.now() / 1000);
+  if (Math.abs(now - timestamp) > 300) return res.status(400).json({ error: 'STALE_REQUEST' });
+
+  const payloadString = JSON.stringify({ amount_cents, lootearn_tx_id, timestamp });
+  const expectedSignature = crypto.createHmac('sha256', HMAC_SECRET).update(payloadString).digest('hex');
+
+  if (signature !== expectedSignature) return res.status(401).json({ error: 'INVALID_SIGNATURE' });
+  if (amount_cents < 100 || amount_cents > 1000) return res.status(400).json({ error: 'INVALID_AMOUNT' });
+
+  try {
+    const { data: existing } = await supabase.from('vouchers').select('code_encrypted, status').eq('lootearn_tx_id', lootearn_tx_id).single();
+    if (existing) {
+      if (existing.status !== 'active') return res.status(400).json({ error: 'ALREADY_USED_OR_CANCELLED' });
+      return res.json({ code: decryptVoucherCode(existing.code_encrypted) });
+    }
+
+    const rawCode = crypto.randomBytes(16).toString('hex').toUpperCase();
+    const { error } = await supabase.from('vouchers').insert([{
+      code_hash: hashVoucherCode(rawCode),
+      code_encrypted: encryptVoucherCode(rawCode),
+      value_cents: amount_cents,
+      lootearn_tx_id: lootearn_tx_id,
+      status: 'active'
+    }]);
+    
+    if (error) throw error;
+    res.json({ code: rawCode });
+  } catch (e) {
+    console.error("Voucher Generate Error:", e);
+    res.status(500).json({ error: 'SERVER_ERROR' });
+  }
 });
 
 // 1. إضافة محدد محاولات صارم (Rate Limiter) خاص بالأكواد
