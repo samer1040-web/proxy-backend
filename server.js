@@ -19,7 +19,7 @@ app.use(express.json({ limit: '10kb' }));
 app.use(express.static('public'));
 
 const supabaseUrl = process.env.SUPABASE_URL;
-const supabaseKey = process.env.SUPABASE_KEY; // يجب أن يكون service_role
+const supabaseKey = process.env.SUPABASE_KEY; // تأكد أنه service_role في Render
 const supabase = createClient(supabaseUrl, supabaseKey, {
   auth: { persistSession: false, autoRefreshToken: false }
 });
@@ -187,16 +187,25 @@ app.delete('/api/admin/delete-transaction/:id', requireAdmin, async (req, res) =
   } catch (e) { res.status(500).json({ error: 'Error' }); }
 });
 
-// Support Chat Routes (Simple & Reliable)
+// Support Chat Routes
 app.post('/api/support/send', authenticateToken, async (req, res) => {
   const message = String(req.body.message || '').trim();
   if (!message || message.length > 1000) return res.status(400).json({ error: 'INVALID' });
+  
   try {
-    const { error } = await supabase.from('support_messages').insert([{ user_id: req.user.id, sender: 'user', message }]);
-    if (error) throw error;
+    const { error } = await supabase.from('support_messages').insert([{ 
+      user_id: Number(req.user.id), 
+      sender: 'user', 
+      message 
+    }]);
+    
+    if (error) {
+      console.error("Chat Send Error:", error);
+      return res.status(500).json({ error: error.message });
+    }
     res.json({ ok: true });
   } catch (e) { 
-    console.error("Chat Send Error:", e);
+    console.error("Catch Error:", e);
     res.status(500).json({ error: 'Error' }); 
   }
 });
@@ -209,7 +218,6 @@ app.get('/api/support/messages', authenticateToken, async (req, res) => {
       .order('created_at', { ascending: true });
     if (error) throw error;
     
-    // Mark admin messages as read
     await supabase.from('support_messages').update({ is_read: true }).eq('user_id', req.user.id).eq('sender', 'admin');
     res.json({ messages: data });
   } catch (e) { res.status(500).json({ error: 'Error' }); }
