@@ -58,17 +58,30 @@ const authenticateToken = (req, res, next) => {
   });
 };
 
+// حماية مسارات الإدارة (للمدير فقط)
+const requireAdmin = (req, res, next) => {
+  authenticateToken(req, res, async () => {
+    try {
+      const { data: user, error } = await supabase.from('users').select('role').eq('id', req.user.id).single();
+      if (error || !user || user.role !== 'admin') {
+        return res.status(403).json({ error: 'Access denied. Admin privileges required.' });
+      }
+      next();
+    } catch (e) {
+      res.status(500).json({ error: 'Server error checking admin privileges' });
+    }
+  });
+};
+
 // ==========================================
 // دوال التشفير (للاستخدام في أكواد الشحن)
 // ==========================================
 function generateVoucherCode() {
-  return crypto.randomBytes(8).toString('hex').toUpperCase(); // 16 حرف
+  return crypto.randomBytes(8).toString('hex').toUpperCase();
 }
-
 function hashVoucherCode(code) {
   return crypto.createHash('sha256').update(code).digest('hex');
 }
-
 function encryptVoucherCode(code) {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', Buffer.from(AES_KEY, 'hex'), iv);
@@ -95,12 +108,11 @@ app.post('/api/register', authLimiter, async (req, res) => {
 
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(password, salt);
-    const { error } = await supabase.from('users').insert([{ email, password: hashedPassword, username: username || email.split('@')[0], balance: 0 }]);
+    const { error } = await supabase.from('users').insert([{ email, password: hashedPassword, username: username || email.split('@')[0], balance: 0, role: 'user' }]);
 
     if (error) throw error;
     res.status(201).json({ message: 'User registered successfully' });
   } catch (error) {
-    console.error("Register Error:", error.message);
     res.status(500).json({ error: 'Server error during registration' });
   }
 });
@@ -109,14 +121,15 @@ app.post('/api/login', authLimiter, async (req, res) => {
   try {
     const { email, password } = req.body;
     if (!email || !password) return res.status(400).json({ error: 'Please enter email and password' });
-    const { data: user, error } = await supabase.from('users').select('id, email, username, balance, password').eq('email', email).single();
+    
+    const { data: user, error } = await supabase.from('users').select('id, email, username, balance, password, role').eq('email', email).single();
     if (error || !user || !user.password) return res.status(400).json({ error: 'Invalid credentials' });
 
     const isMatch = await bcrypt.compare(password, user.password);
     if (!isMatch) return res.status(400).json({ error: 'Invalid credentials' });
 
     const token = jwt.sign({ id: user.id }, JWT_SECRET, { expiresIn: '1d' });
-    res.json({ message: 'Login successful', token, user: { id: user.id, email: user.email, username: user.username || user.email.split('@')[0], balance: user.balance || 0 } });
+    res.json({ message: 'Login successful', token, user: { id: user.id, email: user.email, username: user.username, balance: user.balance || 0, role: user.role || 'user' } });
   } catch (error) {
     res.status(500).json({ error: 'Server error during login' });
   }
@@ -128,16 +141,17 @@ app.post('/api/auth/google', authLimiter, async (req, res) => {
     const ticket = await googleClient.verifyIdToken({ idToken: idToken, audience: GOOGLE_CLIENT_ID });
     const payload = ticket.getPayload();
     const { email, name } = payload;
-    let { data: user } = await supabase.from('users').select('*').eq('email', email).single();
+    let { data: user } = await supabase.from('users').select('id, email, username, balance, role').eq('email', email).single();
+    
     if (!user) {
-      const { data: newUser, error } = await supabase.from('users').insert([{ email, password: '', username: name || email.split('@')[0], balance: 0 }]).select().single();
+      const { data: newUser, error } = await supabase.from('users').insert([{ email, password: '', username: name || email.split('@')[0], balance: 0, role: 'user' }]).select().single();
       if (error) throw error;
       user = newUser;
     }
+    
     const token = jwt.sign({ id: user.id }, JWT_SECRET, { expiresIn: '1d' });
-    res.json({ message: 'Google Login successful', token, user: { id: user.id, email: user.email, username: user.username, balance: user.balance || 0 } });
+    res.json({ message: 'Google Login successful', token, user: { id: user.id, email: user.email, username: user.username, balance: user.balance || 0, role: user.role || 'user' } });
   } catch (error) {
-    console.error("Google Auth Error:", error.message);
     res.status(401).json({ error: 'Google authentication failed' });
   }
 });
@@ -238,12 +252,10 @@ app.post('/api/verify-faucetpay', authenticateToken, async (req, res) => {
 
     res.json({ message: 'Payment verified successfully', newBalance: newBalance });
   } catch (error) {
-    console.error("FaucetPay Verification Error:", error.message);
     res.status(500).json({ error: 'Server error during payment verification' });
   }
 });
 
-// مسار الدفع اليدوي (Binance)
 app.post('/api/manual-topup', authenticateToken, async (req, res) => {
   const { txId, amount, method } = req.body;
   const userId = req.user.id;
@@ -251,7 +263,6 @@ app.post('/api/manual-topup', authenticateToken, async (req, res) => {
   if (!txId || !amount) return res.status(400).json({ error: 'Missing transaction ID or amount' });
 
   try {
-    // محاولة إدراج العملية بحالة "معلقة" (pending)
     const { error: insertError } = await supabase.from('transactions').insert([{ 
         user_id: userId, 
         amount: parseFloat(amount), 
@@ -267,8 +278,64 @@ app.post('/api/manual-topup', authenticateToken, async (req, res) => {
 
     res.json({ message: 'Request submitted for manual review' });
   } catch (error) {
-    console.error("Manual Topup Error:", error.message);
     res.status(500).json({ error: 'Server error during request submission' });
+  }
+});
+
+// ==========================================
+// مسارات لوحة الإدارة (Admin Panel)
+// ==========================================
+app.get('/api/admin/pending-transactions', requireAdmin, async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('transactions')
+      .select('*, users(email, username)')
+      .eq('status', 'pending')
+      .order('created_at', { ascending: false });
+      
+    if (error) throw error;
+    res.json({ transactions: data });
+  } catch (error) {
+    res.status(500).json({ error: 'Server error fetching pending transactions' });
+  }
+});
+
+app.post('/api/admin/approve-transaction', requireAdmin, async (req, res) => {
+  const { txId } = req.body;
+  if (!txId) return res.status(400).json({ error: 'Missing Transaction ID' });
+
+  try {
+    // استدعاء الدالة الذرية التي أنشأناها في قاعدة البيانات
+    const { error } = await supabase.rpc('admin_approve_transaction', { p_tx_id: txId });
+    
+    if (error) {
+      if (error.message.includes('TRANSACTION_NOT_PENDING')) {
+        return res.status(400).json({ error: 'Transaction is already processed or not pending' });
+      }
+      throw error;
+    }
+
+    res.json({ message: 'Transaction approved and balance added successfully' });
+  } catch (error) {
+    res.status(500).json({ error: 'Server error approving transaction' });
+  }
+});
+
+app.post('/api/admin/reject-transaction', requireAdmin, async (req, res) => {
+  const { txId } = req.body;
+  if (!txId) return res.status(400).json({ error: 'Missing Transaction ID' });
+
+  try {
+    const { error } = await supabase
+      .from('transactions')
+      .update({ status: 'rejected' })
+      .eq('id', txId)
+      .eq('status', 'pending'); // تأكيد أنه معلق فقط
+
+    if (error) throw error;
+    res.json({ message: 'Transaction rejected successfully' });
+  } catch (error) {
+    res.status(500).json({ error: 'Server error rejecting transaction' });
   }
 });
 
@@ -332,7 +399,6 @@ app.post('/api/voucher/generate', async (req, res) => {
 
     res.json({ message: 'Voucher generated successfully', code: plainCode, value_cents: valueCents });
   } catch (error) {
-    console.error("Voucher Generation Error:", error.message);
     res.status(500).json({ error: 'Server error during voucher generation' });
   }
 });
@@ -359,7 +425,6 @@ app.post('/api/voucher/redeem', authenticateToken, async (req, res) => {
 
     res.json({ message: 'Voucher redeemed successfully', newBalance: data });
   } catch (error) {
-    console.error("Voucher Redeem Error:", error.message);
     res.status(500).json({ error: 'Server error during voucher redemption' });
   }
 });
