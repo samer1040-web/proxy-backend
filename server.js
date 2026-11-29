@@ -280,12 +280,41 @@ app.post('/api/voucher/generate', (req, res) => {
   res.status(503).json({ error: 'Temporarily disabled' });
 });
 
-app.post('/api/voucher/redeem', authenticateToken, async (req, res) => {
+// 1. إضافة محدد محاولات صارم (Rate Limiter) خاص بالأكواد
+const voucherLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 دقيقة
+  max: 5, // 5 محاولات كحد أقصى لكل IP
+  message: { error: 'TOO_MANY_ATTEMPTS' }
+});
+
+// 2. مسار التفعيل المحصن
+app.post('/api/voucher/redeem', authenticateToken, voucherLimiter, async (req, res) => {
   try {
-    const { data, error } = await supabase.rpc('redeem_voucher', { p_user_id: req.user.id, p_code_hash: hashVoucherCode(req.body.code.trim().toUpperCase()) });
-    if (error) return res.status(400).json({ error: 'Invalid' });
+    const code = String(req.body.code || '').trim().toUpperCase();
+    
+    // التحقق من شكل الكود (16 بايت = 32 حرف Hex) لمنع إرهاق قاعدة البيانات بالطلبات العشوائية
+    if (!code || code.length !== 32 || !/^[A-F0-9]{32}$/.test(code)) {
+       return res.status(400).json({ error: 'INVALID_FORMAT' });
+    }
+
+    const { data, error } = await supabase.rpc('redeem_voucher', { 
+      p_user_id: req.user.id, 
+      p_code_hash: hashVoucherCode(code) 
+    });
+
+    if (error) {
+      // ترجمة أخطاء قاعدة البيانات إلى رموز مفهومة للواجهة الأمامية
+      if (error.message.includes('INVALID_CODE')) return res.status(400).json({ error: 'INVALID_CODE' });
+      if (error.message.includes('USED_OR_CANCELLED')) return res.status(400).json({ error: 'USED_CODE' });
+      if (error.message.includes('EXPIRED')) return res.status(400).json({ error: 'EXPIRED_CODE' });
+      return res.status(400).json({ error: 'FAILED' });
+    }
+
     res.json({ newBalance: data });
-  } catch (e) { res.status(500).json({ error: 'Error' }); }
+  } catch (e) { 
+    console.error("Redeem Error:", e);
+    res.status(500).json({ error: 'SERVER_ERROR' }); 
+  }
 });
 
 const PORT = process.env.PORT || 3000;
