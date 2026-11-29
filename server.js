@@ -58,7 +58,6 @@ const authenticateToken = (req, res, next) => {
   });
 };
 
-// حماية مسارات الإدارة (للمدير فقط)
 const requireAdmin = (req, res, next) => {
   authenticateToken(req, res, async () => {
     try {
@@ -73,15 +72,9 @@ const requireAdmin = (req, res, next) => {
   });
 };
 
-// ==========================================
-// دوال التشفير (للاستخدام في أكواد الشحن)
-// ==========================================
-function generateVoucherCode() {
-  return crypto.randomBytes(8).toString('hex').toUpperCase();
-}
-function hashVoucherCode(code) {
-  return crypto.createHash('sha256').update(code).digest('hex');
-}
+// دوال التشفير
+function generateVoucherCode() { return crypto.randomBytes(8).toString('hex').toUpperCase(); }
+function hashVoucherCode(code) { return crypto.createHash('sha256').update(code).digest('hex'); }
 function encryptVoucherCode(code) {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', Buffer.from(AES_KEY, 'hex'), iv);
@@ -92,7 +85,7 @@ function encryptVoucherCode(code) {
 }
 
 // ==========================================
-// المسارات الأساسية (المصادقة والبروكسي)
+// المصادقة والبروكسي
 // ==========================================
 app.post('/api/register', authLimiter, async (req, res) => {
   try {
@@ -121,7 +114,6 @@ app.post('/api/login', authLimiter, async (req, res) => {
   try {
     const { email, password } = req.body;
     if (!email || !password) return res.status(400).json({ error: 'Please enter email and password' });
-    
     const { data: user, error } = await supabase.from('users').select('id, email, username, balance, password, role').eq('email', email).single();
     if (error || !user || !user.password) return res.status(400).json({ error: 'Invalid credentials' });
 
@@ -163,7 +155,6 @@ app.post('/api/buy-proxy', authenticateToken, async (req, res) => {
     const { data, error } = await supabase.rpc('purchase_plan', { p_user_id: userId, p_plan_id: plan });
     if (error) {
       if (error.message.includes('insufficient_balance')) return res.status(400).json({ error: 'Insufficient balance' });
-      if (error.message.includes('invalid_plan')) return res.status(400).json({ error: 'Invalid plan' });
       return res.status(500).json({ error: 'Server error during purchase' });
     }
     const { data: userData } = await supabase.from('users').select('balance').eq('id', userId).single();
@@ -178,15 +169,11 @@ app.post('/api/change-password', authenticateToken, async (req, res) => {
   try {
     const { oldPassword, newPassword } = req.body;
     const userId = req.user.id;
-    
     if (!newPassword || newPassword.length < 8 || newPassword.length > 72) return res.status(400).json({ error: 'New password must be 8-72 characters' });
     
     const { data: user, error } = await supabase.from('users').select('password').eq('id', userId).single();
     if (error || !user) return res.status(404).json({ error: 'User not found' });
-
-    if (!user.password) {
-        return res.status(400).json({ error: 'Google accounts cannot change password directly here.' });
-    }
+    if (!user.password) return res.status(400).json({ error: 'Google accounts cannot change password here.' });
 
     const isMatch = await bcrypt.compare(oldPassword || '', user.password);
     if (!isMatch) return res.status(400).json({ error: 'Incorrect old password' });
@@ -212,19 +199,16 @@ app.get('/api/proxies', authenticateToken, async (req, res) => {
 });
 
 // ==========================================
-// مسارات الدفع
+// الدفع
 // ==========================================
 app.post('/api/verify-faucetpay', authenticateToken, async (req, res) => {
   const { txId, amount } = req.body;
   const userId = req.user.id;
-
   if (!txId || !amount) return res.status(400).json({ error: 'Missing transaction ID or amount' });
 
   try {
     const FAUCETPAY_API_KEY = process.env.FAUCETPAY_API_KEY;
-    if (!FAUCETPAY_API_KEY) {
-        return res.status(500).json({ error: 'FaucetPay API Key is missing in server config' });
-    }
+    if (!FAUCETPAY_API_KEY) return res.status(500).json({ error: 'FaucetPay API Key is missing' });
 
     const response = await axios.get(`https://faucetpay.io/api/v1/checktransaction`, {
       params: { api_key: FAUCETPAY_API_KEY, txid: txId }
@@ -234,10 +218,7 @@ app.post('/api/verify-faucetpay', authenticateToken, async (req, res) => {
        return res.status(400).json({ error: 'Transaction not found or invalid amount' });
     }
 
-    const { error: insertError } = await supabase.from('transactions').insert([{ 
-        user_id: userId, amount: parseFloat(amount), reference: txId, type: 'faucetpay_topup', status: 'completed' 
-    }]);
-
+    const { error: insertError } = await supabase.from('transactions').insert([{ user_id: userId, amount: parseFloat(amount), reference: txId, type: 'faucetpay_topup', status: 'completed' }]);
     if (insertError) {
         if (insertError.code === '23505') return res.status(400).json({ error: 'Transaction ID already used' });
         throw insertError;
@@ -245,10 +226,8 @@ app.post('/api/verify-faucetpay', authenticateToken, async (req, res) => {
 
     const { data: userData, error: userError } = await supabase.from('users').select('balance').eq('id', userId).single();
     if (userError) throw userError;
-
     const newBalance = (userData.balance || 0) + parseFloat(amount);
-    const { error: updateError } = await supabase.from('users').update({ balance: newBalance }).eq('id', userId);
-    if (updateError) throw updateError;
+    await supabase.from('users').update({ balance: newBalance }).eq('id', userId);
 
     res.json({ message: 'Payment verified successfully', newBalance: newBalance });
   } catch (error) {
@@ -259,23 +238,14 @@ app.post('/api/verify-faucetpay', authenticateToken, async (req, res) => {
 app.post('/api/manual-topup', authenticateToken, async (req, res) => {
   const { txId, amount, method } = req.body;
   const userId = req.user.id;
-
   if (!txId || !amount) return res.status(400).json({ error: 'Missing transaction ID or amount' });
 
   try {
-    const { error: insertError } = await supabase.from('transactions').insert([{ 
-        user_id: userId, 
-        amount: parseFloat(amount), 
-        reference: txId, 
-        type: `${method}_topup`, 
-        status: 'pending' 
-    }]);
-
+    const { error: insertError } = await supabase.from('transactions').insert([{ user_id: userId, amount: parseFloat(amount), reference: txId, type: `${method}_topup`, status: 'pending' }]);
     if (insertError) {
         if (insertError.code === '23505') return res.status(400).json({ error: 'Transaction ID already submitted' });
         throw insertError;
     }
-
     res.json({ message: 'Request submitted for manual review' });
   } catch (error) {
     res.status(500).json({ error: 'Server error during request submission' });
@@ -283,64 +253,147 @@ app.post('/api/manual-topup', authenticateToken, async (req, res) => {
 });
 
 // ==========================================
-// مسارات لوحة الإدارة (Admin Panel)
+// لوحة الإدارة (الطلبات + الحذف)
 // ==========================================
 app.get('/api/admin/pending-transactions', requireAdmin, async (req, res) => {
   try {
-    const { data, error } = await supabase
-      .from('transactions')
-      .select('*, users(email, username)')
-      .eq('status', 'pending')
-      .order('created_at', { ascending: false });
-      
+    const { data, error } = await supabase.from('transactions').select('*, users(email, username)').eq('status', 'pending').order('created_at', { ascending: false });
     if (error) throw error;
     res.json({ transactions: data });
-  } catch (error) {
-    res.status(500).json({ error: 'Server error fetching pending transactions' });
-  }
+  } catch (error) { res.status(500).json({ error: 'Server error fetching transactions' }); }
 });
 
 app.post('/api/admin/approve-transaction', requireAdmin, async (req, res) => {
   const { txId } = req.body;
-  if (!txId) return res.status(400).json({ error: 'Missing Transaction ID' });
-
   try {
-    // استدعاء الدالة الذرية التي أنشأناها في قاعدة البيانات
     const { error } = await supabase.rpc('admin_approve_transaction', { p_tx_id: txId });
-    
     if (error) {
-      if (error.message.includes('TRANSACTION_NOT_PENDING')) {
-        return res.status(400).json({ error: 'Transaction is already processed or not pending' });
-      }
+      if (error.message.includes('TRANSACTION_NOT_PENDING')) return res.status(400).json({ error: 'Transaction is already processed' });
       throw error;
     }
-
-    res.json({ message: 'Transaction approved and balance added successfully' });
-  } catch (error) {
-    res.status(500).json({ error: 'Server error approving transaction' });
-  }
+    res.json({ message: 'Transaction approved' });
+  } catch (error) { res.status(500).json({ error: 'Server error' }); }
 });
 
 app.post('/api/admin/reject-transaction', requireAdmin, async (req, res) => {
   const { txId } = req.body;
-  if (!txId) return res.status(400).json({ error: 'Missing Transaction ID' });
-
   try {
-    const { error } = await supabase
-      .from('transactions')
-      .update({ status: 'rejected' })
-      .eq('id', txId)
-      .eq('status', 'pending'); // تأكيد أنه معلق فقط
+    await supabase.from('transactions').update({ status: 'rejected' }).eq('id', txId).eq('status', 'pending');
+    res.json({ message: 'Transaction rejected' });
+  } catch (error) { res.status(500).json({ error: 'Server error' }); }
+});
 
-    if (error) throw error;
-    res.json({ message: 'Transaction rejected successfully' });
-  } catch (error) {
-    res.status(500).json({ error: 'Server error rejecting transaction' });
-  }
+// مسار جديد: حذف الطلب نهائياً
+app.delete('/api/admin/delete-transaction/:id', requireAdmin, async (req, res) => {
+  const { id } = req.params;
+  try {
+    await supabase.from('transactions').delete().eq('id', id);
+    res.json({ message: 'Transaction deleted' });
+  } catch (error) { res.status(500).json({ error: 'Server error' }); }
 });
 
 // ==========================================
-// مسارات توليد واستبدال أكواد الشحن
+// الدردشة (الزائر)
+// ==========================================
+app.post('/api/support/send', authenticateToken, async (req, res) => {
+  const { message } = req.body;
+  const userId = req.user.id;
+  if (!message) return res.status(400).json({ error: 'Message cannot be empty' });
+
+  try {
+    // التحقق من قاعدة "رسالة واحدة حتى الرد"
+    const { data: lastMsg } = await supabase.from('support_messages')
+      .select('sender, is_read')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .single();
+
+    if (lastMsg && lastMsg.sender === 'user' && lastMsg.is_read === false) {
+      return res.status(400).json({ error: 'Please wait for admin reply before sending a new message.' });
+    }
+
+    await supabase.from('support_messages').insert([{ user_id: userId, message, sender: 'user' }]);
+    res.json({ message: 'Message sent successfully' });
+  } catch (error) { res.status(500).json({ error: 'Server error' }); }
+});
+
+app.get('/api/support/messages', authenticateToken, async (req, res) => {
+  const userId = req.user.id;
+  try {
+    const { data, error } = await supabase.from('support_messages')
+      .select('*')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: true });
+    if (error) throw error;
+    
+    // إذا كان آخر رد من الأدمن، نجعل الحالة "مقروءة" للزائر
+    await supabase.from('support_messages').update({ is_read: true }).eq('user_id', userId).eq('sender', 'admin');
+    
+    res.json({ messages: data });
+  } catch (error) { res.status(500).json({ error: 'Server error' }); }
+});
+
+// ==========================================
+// الدردشة (الأدمن)
+// ==========================================
+app.get('/api/admin/support/chats', requireAdmin, async (req, res) => {
+  try {
+    // جلب قائمة بكل من أرسل رسالة (بدون تكرار)
+    const { data, error } = await supabase.from('support_messages')
+      .select('user_id, created_at, is_read, sender, users(email, username)')
+      .order('created_at', { ascending: false });
+    if (error) throw error;
+
+    const uniqueChats = [];
+    const map = new Set();
+    data.forEach(msg => {
+      if (!map.has(msg.user_id)) {
+        map.add(msg.user_id);
+        uniqueChats.push(msg);
+      }
+    });
+    res.json({ chats: uniqueChats });
+  } catch (error) { res.status(500).json({ error: 'Server error' }); }
+});
+
+app.get('/api/admin/support/messages/:userId', requireAdmin, async (req, res) => {
+  const { userId } = req.params;
+  try {
+    const { data, error } = await supabase.from('support_messages')
+      .select('*')
+      .eq('user_id', userId)
+      .order('created_at', { ascending: true });
+    if (error) throw error;
+    
+    // جعل رسائل الزائر "مقروءة" من قبل الإدارة
+    await supabase.from('support_messages').update({ is_read: true }).eq('user_id', userId).eq('sender', 'user');
+    
+    res.json({ messages: data });
+  } catch (error) { res.status(500).json({ error: 'Server error' }); }
+});
+
+app.post('/api/admin/support/reply', requireAdmin, async (req, res) => {
+  const { userId, message } = req.body;
+  if (!userId || !message) return res.status(400).json({ error: 'Missing fields' });
+
+  try {
+    await supabase.from('support_messages').insert([{ user_id: userId, message, sender: 'admin' }]);
+    res.json({ message: 'Reply sent' });
+  } catch (error) { res.status(500).json({ error: 'Server error' }); }
+});
+
+// مسار حذف المحادثة
+app.delete('/api/admin/support/delete/:userId', requireAdmin, async (req, res) => {
+  const { userId } = req.params;
+  try {
+    await supabase.from('support_messages').delete().eq('user_id', userId);
+    res.json({ message: 'Conversation deleted' });
+  } catch (error) { res.status(500).json({ error: 'Server error' }); }
+});
+
+// ==========================================
+// أكواد الشحن (LootEarn)
 // ==========================================
 app.post('/api/voucher/generate', async (req, res) => {
   const signature = req.headers['x-signature'];
@@ -348,21 +401,14 @@ app.post('/api/voucher/generate', async (req, res) => {
   const nonce = req.headers['x-nonce'];
   const { points, idempotencyKey } = req.body;
 
-  if (!signature || !timestamp || !nonce || !points || !idempotencyKey) {
-    return res.status(400).json({ error: 'Missing required headers or body fields' });
-  }
+  if (!signature || !timestamp || !nonce || !points || !idempotencyKey) return res.status(400).json({ error: 'Missing fields' });
 
   const now = Math.floor(Date.now() / 1000);
-  if (Math.abs(now - parseInt(timestamp)) > 300) {
-    return res.status(401).json({ error: 'Request expired' });
-  }
+  if (Math.abs(now - parseInt(timestamp)) > 300) return res.status(401).json({ error: 'Request expired' });
 
   const payload = `${timestamp}.${nonce}.${JSON.stringify(req.body)}`;
   const expectedSignature = crypto.createHmac('sha256', HMAC_SECRET).update(payload).digest('hex');
-  
-  if (!crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expectedSignature))) {
-    return res.status(401).json({ error: 'Invalid signature' });
-  }
+  if (!crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expectedSignature))) return res.status(401).json({ error: 'Invalid signature' });
 
   try {
     const { error: nonceError } = await supabase.from('nonces').insert([{ nonce }]);
@@ -372,61 +418,38 @@ app.post('/api/voucher/generate', async (req, res) => {
     }
 
     const { data: existingVoucher } = await supabase.from('vouchers').select('*').eq('idempotency_key', idempotencyKey).single();
-    if (existingVoucher) {
-      return res.status(200).json({ message: 'Voucher already generated', value_cents: existingVoucher.value_cents });
-    }
+    if (existingVoucher) return res.status(200).json({ message: 'Voucher already generated', value_cents: existingVoucher.value_cents });
 
     const valueCents = Math.floor(points / 10);
     const plainCode = generateVoucherCode();
     const codeHash = hashVoucherCode(plainCode);
     const codeEncrypted = encryptVoucherCode(plainCode);
-
-    const expiresAt = new Date();
-    expiresAt.setDate(expiresAt.getDate() + 30);
+    const expiresAt = new Date(); expiresAt.setDate(expiresAt.getDate() + 30);
 
     const { error: insertError } = await supabase.from('vouchers').insert([{
-      code_hash: codeHash,
-      code_encrypted: codeEncrypted,
-      value_cents: valueCents,
-      status: 'active',
-      expires_at: expiresAt.toISOString(),
-      idempotency_key: idempotencyKey
+      code_hash: codeHash, code_encrypted: codeEncrypted, value_cents: valueCents, status: 'active', expires_at: expiresAt.toISOString(), idempotency_key: idempotencyKey
     }]);
 
     if (insertError) throw insertError;
-
     await supabase.from('audit_log').insert([{ action: 'create', details: { points, valueCents } }]);
-
     res.json({ message: 'Voucher generated successfully', code: plainCode, value_cents: valueCents });
-  } catch (error) {
-    res.status(500).json({ error: 'Server error during voucher generation' });
-  }
+  } catch (error) { res.status(500).json({ error: 'Server error' }); }
 });
 
 app.post('/api/voucher/redeem', authenticateToken, async (req, res) => {
   const { code } = req.body;
   const userId = req.user.id;
-
   if (!code) return res.status(400).json({ error: 'Voucher code is required' });
 
   try {
     const codeHash = hashVoucherCode(code.trim().toUpperCase());
-    const { data, error } = await supabase.rpc('redeem_voucher', {
-      p_user_id: userId,
-      p_code_hash: codeHash
-    });
-
+    const { data, error } = await supabase.rpc('redeem_voucher', { p_user_id: userId, p_code_hash: codeHash });
     if (error) {
-      if (error.message.includes('INVALID_OR_USED_VOUCHER')) {
-        return res.status(400).json({ error: 'Invalid, expired, or already used voucher' });
-      }
+      if (error.message.includes('INVALID_OR_USED_VOUCHER')) return res.status(400).json({ error: 'Invalid or used voucher' });
       throw error;
     }
-
     res.json({ message: 'Voucher redeemed successfully', newBalance: data });
-  } catch (error) {
-    res.status(500).json({ error: 'Server error during voucher redemption' });
-  }
+  } catch (error) { res.status(500).json({ error: 'Server error' }); }
 });
 
 const PORT = process.env.PORT || 3000;
