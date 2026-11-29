@@ -197,6 +197,9 @@ app.get('/api/proxies', authenticateToken, async (req, res) => {
   }
 });
 
+// ==========================================
+// مسارات الدفع
+// ==========================================
 app.post('/api/verify-faucetpay', authenticateToken, async (req, res) => {
   const { txId, amount } = req.body;
   const userId = req.user.id;
@@ -240,8 +243,37 @@ app.post('/api/verify-faucetpay', authenticateToken, async (req, res) => {
   }
 });
 
+// مسار الدفع اليدوي (Binance)
+app.post('/api/manual-topup', authenticateToken, async (req, res) => {
+  const { txId, amount, method } = req.body;
+  const userId = req.user.id;
+
+  if (!txId || !amount) return res.status(400).json({ error: 'Missing transaction ID or amount' });
+
+  try {
+    // محاولة إدراج العملية بحالة "معلقة" (pending)
+    const { error: insertError } = await supabase.from('transactions').insert([{ 
+        user_id: userId, 
+        amount: parseFloat(amount), 
+        reference: txId, 
+        type: `${method}_topup`, 
+        status: 'pending' 
+    }]);
+
+    if (insertError) {
+        if (insertError.code === '23505') return res.status(400).json({ error: 'Transaction ID already submitted' });
+        throw insertError;
+    }
+
+    res.json({ message: 'Request submitted for manual review' });
+  } catch (error) {
+    console.error("Manual Topup Error:", error.message);
+    res.status(500).json({ error: 'Server error during request submission' });
+  }
+});
+
 // ==========================================
-// 8. مسار توليد الأكواد (للموقع LootEarn)
+// مسارات توليد واستبدال أكواد الشحن
 // ==========================================
 app.post('/api/voucher/generate', async (req, res) => {
   const signature = req.headers['x-signature'];
@@ -253,13 +285,11 @@ app.post('/api/voucher/generate', async (req, res) => {
     return res.status(400).json({ error: 'Missing required headers or body fields' });
   }
 
-  // 1. التحقق من الوقت (يُرفض الطلب إذا مر أكثر من 5 دقائق)
   const now = Math.floor(Date.now() / 1000);
   if (Math.abs(now - parseInt(timestamp)) > 300) {
     return res.status(401).json({ error: 'Request expired' });
   }
 
-  // 2. التحقق من التوقيع (HMAC)
   const payload = `${timestamp}.${nonce}.${JSON.stringify(req.body)}`;
   const expectedSignature = crypto.createHmac('sha256', HMAC_SECRET).update(payload).digest('hex');
   
@@ -268,33 +298,24 @@ app.post('/api/voucher/generate', async (req, res) => {
   }
 
   try {
-    // 3. التحقق من الـ Nonce (لمنع إعادة الإرسال)
     const { error: nonceError } = await supabase.from('nonces').insert([{ nonce }]);
     if (nonceError) {
       if (nonceError.code === '23505') return res.status(401).json({ error: 'Nonce already used' });
       throw nonceError;
     }
 
-    // 4. التحقق من الـ Idempotency Key (إذا كان الطلب مكرراً، نرجع نفس الكود السابق)
     const { data: existingVoucher } = await supabase.from('vouchers').select('*').eq('idempotency_key', idempotencyKey).single();
     if (existingVoucher) {
-      // إرجاع الكود المشفر (يجب فك تشفيره هنا - لكن للتبسيط سنعيد رسالة نجاح)
-      // ملاحظة: في بيئة الإنتاج، يجب فك التشفير وإرجاع الكود الأصلي.
       return res.status(200).json({ message: 'Voucher already generated', value_cents: existingVoucher.value_cents });
     }
 
-    // 5. حساب القيمة (كل 1000 نقطة = 1 دولار = 100 سنت)
-    // المعادلة: (النقاط / 1000) * 100 = النقاط / 10
     const valueCents = Math.floor(points / 10);
-
-    // 6. توليد الكود وتشفيره
     const plainCode = generateVoucherCode();
     const codeHash = hashVoucherCode(plainCode);
     const codeEncrypted = encryptVoucherCode(plainCode);
 
-    // 7. الحفظ في قاعدة البيانات
     const expiresAt = new Date();
-    expiresAt.setDate(expiresAt.getDate() + 30); // صلاحية 30 يوم
+    expiresAt.setDate(expiresAt.getDate() + 30);
 
     const { error: insertError } = await supabase.from('vouchers').insert([{
       code_hash: codeHash,
@@ -307,20 +328,15 @@ app.post('/api/voucher/generate', async (req, res) => {
 
     if (insertError) throw insertError;
 
-    // 8. تسجيل في سجل التدقيق
     await supabase.from('audit_log').insert([{ action: 'create', details: { points, valueCents } }]);
 
     res.json({ message: 'Voucher generated successfully', code: plainCode, value_cents: valueCents });
-
   } catch (error) {
     console.error("Voucher Generation Error:", error.message);
     res.status(500).json({ error: 'Server error during voucher generation' });
   }
 });
 
-// ==========================================
-// 9. مسار استبدال الكود (للتطبيق)
-// ==========================================
 app.post('/api/voucher/redeem', authenticateToken, async (req, res) => {
   const { code } = req.body;
   const userId = req.user.id;
@@ -329,8 +345,6 @@ app.post('/api/voucher/redeem', authenticateToken, async (req, res) => {
 
   try {
     const codeHash = hashVoucherCode(code.trim().toUpperCase());
-
-    // استدعاء الدالة الذرية في قاعدة البيانات
     const { data, error } = await supabase.rpc('redeem_voucher', {
       p_user_id: userId,
       p_code_hash: codeHash
@@ -344,7 +358,6 @@ app.post('/api/voucher/redeem', authenticateToken, async (req, res) => {
     }
 
     res.json({ message: 'Voucher redeemed successfully', newBalance: data });
-
   } catch (error) {
     console.error("Voucher Redeem Error:", error.message);
     res.status(500).json({ error: 'Server error during voucher redemption' });
