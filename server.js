@@ -276,17 +276,8 @@ app.delete('/api/admin/support/delete/:userId', requireAdmin, async (req, res) =
 });
 
 // Vouchers
-app.post('/api/voucher/generate', async (req, res) => {
-  const { points, idempotencyKey } = req.body;
-  try {
-    const plainCode = generateVoucherCode();
-    await supabase.from('vouchers').insert([{
-      code_hash: hashVoucherCode(plainCode), code_encrypted: encryptVoucherCode(plainCode), 
-      value_cents: Math.floor(points / 10), status: 'active', 
-      expires_at: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(), idempotency_key: idempotencyKey
-    }]);
-    res.json({ code: plainCode, value_cents: Math.floor(points / 10) });
-  } catch (e) { res.status(500).json({ error: 'Error' }); }
+app.post('/api/voucher/generate', (req, res) => {
+  res.status(503).json({ error: 'Temporarily disabled' });
 });
 
 app.post('/api/voucher/redeem', authenticateToken, async (req, res) => {
