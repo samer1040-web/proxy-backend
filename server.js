@@ -299,7 +299,7 @@ app.post('/api/voucher/generate', async (req, res) => {
   const expectedSignature = crypto.createHmac('sha256', HMAC_SECRET).update(payloadString).digest('hex');
 
   if (signature !== expectedSignature) return res.status(401).json({ error: 'INVALID_SIGNATURE' });
-  if (amount_cents < 100 || amount_cents > 1000) return res.status(400).json({ error: 'INVALID_AMOUNT' });
+  if (amount_cents < 30 || amount_cents > 1000) return res.status(400).json({ error: 'INVALID_AMOUNT' });
 
   try {
         // نجلب المبلغ (value_cents) أيضاً للتحقق منه
