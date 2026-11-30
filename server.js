@@ -302,9 +302,18 @@ app.post('/api/voucher/generate', async (req, res) => {
   if (amount_cents < 100 || amount_cents > 1000) return res.status(400).json({ error: 'INVALID_AMOUNT' });
 
   try {
-    const { data: existing } = await supabase.from('vouchers').select('code_encrypted, status').eq('lootearn_tx_id', lootearn_tx_id).single();
+        // نجلب المبلغ (value_cents) أيضاً للتحقق منه
+    const { data: existing } = await supabase.from('vouchers').select('code_encrypted, status, value_cents').eq('lootearn_tx_id', lootearn_tx_id).single();
     if (existing) {
-      if (existing.status !== 'active') return res.status(400).json({ error: 'ALREADY_USED_OR_CANCELLED' });
+      // إذا كان رقم العملية موجوداً ولكن المبلغ مختلف، نرفض الطلب (منع التلاعب)
+      if (existing.value_cents !== amount_cents) {
+        return res.status(400).json({ error: 'AMOUNT_MISMATCH' });
+      }
+      // إذا كان الكود مستخدماً أو ملغياً
+      if (existing.status !== 'active') {
+        return res.status(400).json({ error: 'ALREADY_USED_OR_CANCELLED' });
+      }
+      // إذا كان كل شيء سليماً، نعيد نفس الكود
       return res.json({ code: decryptVoucherCode(existing.code_encrypted) });
     }
 
