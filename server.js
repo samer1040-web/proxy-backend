@@ -359,6 +359,7 @@ app.post('/api/voucher/redeem', authenticateToken, voucherLimiter, async (req, r
     });
 
     if (error) {
+            console.error('Redeem RPC Error:', error);
       // ترجمة أخطاء قاعدة البيانات إلى رموز مفهومة للواجهة الأمامية
       if (error.message.includes('INVALID_CODE')) return res.status(400).json({ error: 'INVALID_CODE' });
       if (error.message.includes('USED_OR_CANCELLED')) return res.status(400).json({ error: 'USED_CODE' });
