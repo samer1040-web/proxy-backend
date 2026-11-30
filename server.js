@@ -322,7 +322,8 @@ app.post('/api/voucher/generate', async (req, res) => {
       code_hash: hashVoucherCode(rawCode),
       code_encrypted: encryptVoucherCode(rawCode),
       value_cents: amount_cents,
-            lootearn_tx_id: lootearn_tx_id,
+                  lootearn_tx_id: lootearn_tx_id,
+      idempotency_key: lootearn_tx_id,
       status: 'active',
       expires_at: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString()
     }]);
